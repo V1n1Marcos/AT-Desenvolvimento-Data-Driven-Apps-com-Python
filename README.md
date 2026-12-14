@@ -38,3 +38,4 @@ uvicorn api:app --reload
 streamlit run app_completo.py
 
 
+
