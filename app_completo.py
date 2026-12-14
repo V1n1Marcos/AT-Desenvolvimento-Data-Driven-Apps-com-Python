@@ -14,14 +14,7 @@ st.set_page_config(page_title="Análise de Partidas - StatsBomb", layout="wide")
 st.title("Análise de Partidas de Futebol (StatsBomb + Gemini)")
 
 
-def obter_cliente_genai() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        st.error("Defina a variável de ambiente GEMINI_API_KEY antes de usar a IA.")
-        st.stop()
-    return genai.Client(api_key=api_key)
-
-
+# --- Dados e Estatísticas ---
 @st.cache_data
 def carregar_eventos(match_id: int) -> pd.DataFrame:
     return sb.events(match_id=match_id)
@@ -55,18 +48,24 @@ def tabela_jogadores(df: pd.DataFrame) -> pd.DataFrame:
     return pd.DataFrame([stats_jogador(df, nome) for nome in jogadores])
 
 
-@st.cache_data
-def resumir_partida_ui(match_id: int) -> str:
-    df = carregar_eventos(match_id)
+def eventos_chave_texto(df: pd.DataFrame, limite: int = 60) -> list[dict]:
     principais = df[df["type"].isin(["Goal", "Shot", "Substitution", "Foul Committed"])]
     cols = [c for c in ["minute", "team", "player", "type", "shot_outcome"] if c in principais.columns]
-    dados = principais[cols].head(60).to_dict(orient="records")
+    return principais[cols].head(limite).to_dict(orient="records")
+
+
+# --- Funções com Gemini ---
+@st.cache_data
+def resumir_partida_ui(match_id: int, api_key: str) -> str:
+    df = carregar_eventos(match_id)
+    dados = eventos_chave_texto(df)
 
     prompt = (
         "Faça um resumo curto, claro e amigável em português com base APENAS nestes eventos:\n"
         f"{dados}"
     )
-    resp = obter_cliente_genai().models.generate_content(
+    client = genai.Client(api_key=api_key)
+    resp = client.models.generate_content(
         model=MODELO,
         contents=prompt,
         config=types.GenerateContentConfig(temperature=0.2),
@@ -75,11 +74,9 @@ def resumir_partida_ui(match_id: int) -> str:
 
 
 @st.cache_data
-def narrar_partida_ui(match_id: int, estilo: str) -> str:
+def narrar_partida_ui(match_id: int, estilo: str, api_key: str) -> str:
     df = carregar_eventos(match_id)
-    principais = df[df["type"].isin(["Goal", "Shot", "Substitution", "Foul Committed"])]
-    cols = [c for c in ["minute", "team", "player", "type", "shot_outcome"] if c in principais.columns]
-    dados = principais[cols].head(60).to_dict(orient="records")
+    dados = eventos_chave_texto(df)
 
     instrucoes = {
         "formal": "Escreva de forma formal, sóbria e objetiva.",
@@ -91,7 +88,8 @@ def narrar_partida_ui(match_id: int, estilo: str) -> str:
         f"Estilo: {instrucoes[estilo]}\n"
         "Não invente nomes, placares ou lances fora dos dados."
     )
-    resp = obter_cliente_genai().models.generate_content(
+    client = genai.Client(api_key=api_key)
+    resp = client.models.generate_content(
         model=MODELO,
         contents=prompt,
         config=types.GenerateContentConfig(temperature=0.5 if estilo == "humoristico" else 0.2),
@@ -99,11 +97,8 @@ def narrar_partida_ui(match_id: int, estilo: str) -> str:
     return (resp.text or "").strip()
 
 
-def responder_agente(df: pd.DataFrame, pergunta: str) -> str:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        return "Defina GEMINI_API_KEY para usar o agente."
-
+# --- Agente ReAct com LangChain ---
+def responder_agente(df: pd.DataFrame, pergunta: str, api_key: str) -> str:
     @tool
     def consultar_eventos(event_type: str, period: int | None = None, limit: int = 20) -> str:
         """Consulta eventos específicos ('Pass', 'Shot', 'Substitution', 'Foul Committed', 'Duel') opcionalmente por período (1 ou 2)."""
@@ -149,7 +144,12 @@ def responder_agente(df: pd.DataFrame, pergunta: str) -> str:
     return str(msgs[-1].content) if msgs else ""
 
 
-# --- 1. Seleção da Partida ---
+# --- Interface ---
+api_key = os.getenv("GEMINI_API_KEY")
+if not api_key:
+    st.error("Defina a variável de ambiente GEMINI_API_KEY antes de usar a IA.")
+    st.stop()
+
 match_id = int(st.number_input("ID da Partida", min_value=1, value=3869685, step=1))
 df_eventos = carregar_eventos(match_id)
 
@@ -164,21 +164,19 @@ aba_resumo_narr, aba_perfil, aba_eventos_stats, aba_agente = st.tabs(
     ["Resumo & Narração", "Perfil & Comparação", "Eventos & Gráficos", "Agente ReAct"]
 )
 
-# --- 2. Sumarização e Narração ---
 with aba_resumo_narr:
     col_r, col_n = st.columns(2)
     with col_r:
         st.subheader("Sumarização da Partida")
         if st.button("Gerar Sumarização"):
-            st.write(resumir_partida_ui(match_id))
+            st.write(resumir_partida_ui(match_id, api_key))
 
     with col_n:
         st.subheader("Narração Personalizada")
         estilo = st.selectbox("Estilo de narração", ["formal", "humoristico", "tecnico"])
         if st.button("Gerar Narração"):
-            st.write(narrar_partida_ui(match_id, estilo))
+            st.write(narrar_partida_ui(match_id, estilo, api_key))
 
-# --- 3. Perfil Detalhado e Comparação ---
 with aba_perfil:
     st.subheader("Perfil do Jogador")
     if jogadores:
@@ -203,12 +201,15 @@ with aba_perfil:
             st.dataframe(df_comp, use_container_width=True)
             st.bar_chart(df_comp.T)
 
-# --- 4. Filtros de Eventos, Tabela e Gráfico ---
 with aba_eventos_stats:
     st.subheader("Filtros de Eventos")
     tipos = sorted(df_eventos["type"].dropna().unique().tolist())
     apenas_cartoes = st.checkbox("Apenas eventos com cartão")
-    tipos_sel = st.multiselect("Tipos de evento", tipos, default=[t for t in ["Shot", "Substitution", "Foul Committed"] if t in tipos])
+    tipos_sel = st.multiselect(
+        "Tipos de evento",
+        tipos,
+        default=[t for t in ["Shot", "Substitution", "Foul Committed"] if t in tipos],
+    )
 
     filtrados = df_eventos.copy()
     if apenas_cartoes:
@@ -229,9 +230,8 @@ with aba_eventos_stats:
         metrica = st.selectbox("Métrica do gráfico", ["Passes", "Finalizações", "Desarmes", "Minutos"])
         st.bar_chart(df_stats.sort_values(metrica, ascending=False).head(10).set_index("Jogador")[metrica])
 
-# --- 5. Agente ReAct ---
 with aba_agente:
     st.subheader("Pergunte ao Agente sobre a Partida")
     pergunta = st.text_input("Sua pergunta", value="Quem deu mais passes na partida?")
     if st.button("Perguntar ao Agente") and pergunta.strip():
-        st.write(responder_agente(df_eventos, pergunta))
+        st.write(responder_agente(df_eventos, pergunta, api_key))

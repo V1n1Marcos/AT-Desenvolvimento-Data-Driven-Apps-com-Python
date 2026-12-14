@@ -13,13 +13,7 @@ EstiloNarracao = Literal["formal", "humoristico", "tecnico"]
 app = FastAPI(title="Análise de Partidas (FastAPI + StatsBomb + Gemini)")
 
 
-def obter_cliente() -> genai.Client:
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY não configurada.")
-    return genai.Client(api_key=api_key)
-
-
+# --- Modelos Pydantic ---
 class MatchRequest(BaseModel):
     match_id: int
 
@@ -62,6 +56,14 @@ INSTRUCOES_ESTILO = {
 }
 
 
+# --- Funções Auxiliares ---
+def obter_api_key() -> str:
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY não configurada.")
+    return api_key
+
+
 def carregar_eventos_api(match_id: int) -> pd.DataFrame:
     df = sb.events(match_id=match_id)
     if df.empty:
@@ -75,35 +77,50 @@ def eventos_chave_texto(df: pd.DataFrame, limite: int = 60) -> list[dict]:
     return principais[cols].head(limite).to_dict(orient="records")
 
 
+# --- Regras de Negócio ---
 def gerar_resumo_api(match_id: int) -> str:
+    api_key = obter_api_key()
     df = carregar_eventos_api(match_id)
     dados = eventos_chave_texto(df)
+
     prompt = (
         "Faça um resumo curto, claro e amigável em português com base APENAS nestes eventos:\n"
         f"{dados}"
     )
-    resp = obter_cliente().models.generate_content(
-        model=MODELO,
-        contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.2),
-    )
-    return (resp.text or "").strip()
+
+    try:
+        with genai.Client(api_key=api_key) as client:
+            resp = client.models.generate_content(
+                model=MODELO,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.2),
+            )
+        return (resp.text or "").strip()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Erro ao gerar resumo com Gemini: {e}")
 
 
 def gerar_narracao_api(match_id: int, style: EstiloNarracao) -> str:
+    api_key = obter_api_key()
     df = carregar_eventos_api(match_id)
     dados = eventos_chave_texto(df)
+
     prompt = (
         f"Crie uma narração em português baseada APENAS nestes eventos:\n{dados}\n\n"
         f"Estilo: {INSTRUCOES_ESTILO[style]}\n"
         "Não invente nomes, placares ou lances fora dos dados."
     )
-    resp = obter_cliente().models.generate_content(
-        model=MODELO,
-        contents=prompt,
-        config=types.GenerateContentConfig(temperature=0.5 if style == "humoristico" else 0.2),
-    )
-    return (resp.text or "").strip()
+
+    try:
+        with genai.Client(api_key=api_key) as client:
+            resp = client.models.generate_content(
+                model=MODELO,
+                contents=prompt,
+                config=types.GenerateContentConfig(temperature=0.5 if style == "humoristico" else 0.2),
+            )
+        return (resp.text or "").strip()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Erro ao gerar narração com Gemini: {e}")
 
 
 def gerar_perfil_jogador_api(match_id: int, player_name: str) -> PlayerProfileResponse:
@@ -132,6 +149,7 @@ def gerar_perfil_jogador_api(match_id: int, player_name: str) -> PlayerProfileRe
     )
 
 
+# --- Endpoints ---
 @app.get("/")
 def raiz():
     return {"status": "ok", "endpoints": ["/match_summary", "/match_narration", "/player_profile"]}
